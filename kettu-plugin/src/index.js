@@ -60,7 +60,8 @@ const defaultLocalConfig = {
         censored_replacement: "*",
         debug: false,
         debug_message: DEFAULT_DEBUG_MESSAGE,
-        blocked_by_dom: false
+        blocked_by_dom: false,
+        plugin_locked: false
     },
     rules: [],
     rules_groups: [],
@@ -711,7 +712,8 @@ function applyRawJsonConfigPatch(currentConfig, rawJsonText) {
         censored_replacement: value => typeof value === "string",
         debug: value => typeof value === "boolean",
         debug_message: value => typeof value === "string",
-        blocked_by_dom: value => typeof value === "boolean"
+        blocked_by_dom: value => typeof value === "boolean",
+        plugin_locked: value => typeof value === "boolean"
     };
     Object.keys(configFieldSpecs).forEach(key => {
         if (!(key in candidateConfig)) return;
@@ -3208,7 +3210,17 @@ function ConfigPanel(props) {
                             blocked_by_dom: !prev.config.blocked_by_dom
                         }
                     }));
-                }, { active: editableConfig.config.blocked_by_dom, noTopMargin: true, key: "blocked_by_dom-toggle" })
+                }, { active: editableConfig.config.blocked_by_dom, noTopMargin: true, key: "blocked_by_dom-toggle" }),
+                // Locks the plugin on in their Vencord (desktop); only an allowed editor can unlock it.
+                button(editableConfig.config.plugin_locked ? "Plugin Locked On" : "Plugin Unlocked", () => {
+                    setEditableConfig(prev => ({
+                        ...prev,
+                        config: {
+                            ...prev.config,
+                            plugin_locked: !prev.config.plugin_locked
+                        }
+                    }));
+                }, { active: editableConfig.config.plugin_locked, noTopMargin: true, key: "plugin_locked-toggle" })
             )
         )) : null,
 

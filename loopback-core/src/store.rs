@@ -266,7 +266,7 @@ impl ConfigStore {
     pub async fn update_config(
         &self,
         editor_id: &str,
-        config: LocalConfig,
+        mut config: LocalConfig,
         expected_revision: Option<u64>,
     ) -> Result<()> {
         let mut state = self.state.write().await;
@@ -283,6 +283,14 @@ impl ConfigStore {
             }
         }
 
+        // A plugin from before the lock sends none: it stays as it is. The owner can lock the
+        // plugin on but not unlock it; their other changes still save.
+        let current = state.config.config.plugin_locked;
+        if config.config.plugin_locked.is_none()
+            || (editor_id == state.owner_discord_id && current == Some(true))
+        {
+            config.config.plugin_locked = current;
+        }
         state.config = config;
         state.revision = state.revision.saturating_add(1);
         self.persist(&state).await?;
@@ -443,6 +451,36 @@ mod tests {
             store.get().await.config.config.censored_replacement,
             "*".to_string()
         );
+    }
+
+    #[tokio::test]
+    async fn only_an_allowed_editor_can_unlock_the_plugin() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = ConfigStore::load_or_create(&path, "owner".to_string())
+            .await
+            .unwrap();
+        store.add_editor("owner", "editor".to_string()).await.unwrap();
+        let with = |locked: Option<bool>, replacement: &str| {
+            let mut config = LocalConfig::default();
+            config.config.plugin_locked = locked;
+            config.config.censored_replacement = replacement.to_string();
+            config
+        };
+
+        let locked = || async { store.get().await.config.config.plugin_locked };
+        store.update_config("owner", with(Some(true), "*"), None).await.unwrap();
+        assert_eq!(locked().await, Some(true), "the owner can lock it");
+
+        store.update_config("owner", with(Some(false), "#"), None).await.unwrap();
+        assert_eq!(locked().await, Some(true), "the owner can't unlock it");
+        assert_eq!(store.get().await.config.config.censored_replacement, "#", "the owner's other changes still save");
+
+        store.update_config("editor", with(None, "%"), None).await.unwrap();
+        assert_eq!(locked().await, Some(true), "an editor's plugin from before the lock leaves it alone");
+
+        store.update_config("editor", with(Some(false), "#"), None).await.unwrap();
+        assert_eq!(locked().await, Some(false), "an allowed editor can unlock it");
     }
 
     #[tokio::test]
