@@ -1577,7 +1577,7 @@ fn validate_config_shape(value: &Value) -> Result<(), String> {
         "debug",
         "blocked_by_dom",
     ];
-    if !has_keys(config, &config_keys, &["debug_message"]) {
+    if !has_keys(config, &config_keys, &["debug_message", "plugin_locked"]) {
         return Err("config.config has unexpected or missing fields".to_string());
     }
 
@@ -1684,6 +1684,8 @@ mod tests {
         let mut config = sample_config();
         assert!(validate_config_shape(&config).is_ok(), "configs without debug_message still pass");
         config["config"]["debug_message"] = serde_json::json!("(was: {original})");
+        assert!(validate_config_shape(&config).is_ok());
+        config["config"]["plugin_locked"] = serde_json::json!(true);
         assert!(validate_config_shape(&config).is_ok());
         config["config"]["surprise"] = serde_json::json!(true);
         assert!(validate_config_shape(&config).is_err());

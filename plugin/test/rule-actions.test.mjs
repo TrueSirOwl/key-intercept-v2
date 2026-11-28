@@ -127,6 +127,7 @@ assert.equal(harness.parseDuration("5 minutes"), null);
     assert.equal(run("rule.4.replacement", "set", "z").rules[0].rule_replacement, "z");
     assert.equal(run("rule.9.enabled", "disable", null), base, "a removed rule is ignored");
     assert.equal(run("config.blocked_by_dom", "disable", null), base, "Sub Control can't be changed by rules");
+    assert.equal(run("config.plugin_locked", "disable", null), base, "the plugin lock can't be changed by rules");
 
     const withDangling = { ...base, rules: [{ ...base.rules[0], actions: [{ target: "group.2.enabled", op: "enable", value: null }, { target: "group.3.enabled", op: "enable", value: null }] }] };
     assert.deepEqual(harness.withoutDanglingRuleActions(withDangling).rules[0].actions.map(action => action.target), ["group.2.enabled"]);

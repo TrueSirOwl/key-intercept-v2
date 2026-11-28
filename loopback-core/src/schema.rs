@@ -21,6 +21,11 @@ pub struct Config {
     pub debug_message: String,
     #[serde(default)]
     pub blocked_by_dom: bool,
+    /// Keeps the Vencord plugin from being turned off. Anyone who can edit the config can lock it
+    /// on; only an allowed editor can unlock it (the store keeps it on when the owner saves).
+    /// None: sent by a plugin from before the lock, which leaves it as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_locked: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +150,7 @@ impl Default for LocalConfig {
                 debug: false,
                 debug_message: default_debug_message(),
                 blocked_by_dom: false,
+                plugin_locked: None,
             },
             rules: vec![],
             rules_groups: vec![],

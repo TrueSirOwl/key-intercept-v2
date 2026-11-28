@@ -1,4 +1,4 @@
-import { definePluginSettings } from "@api/Settings";
+import { definePluginSettings, Settings } from "@api/Settings";
 import { findGroupChildrenByChildId } from "@api/ContextMenu";
 import definePlugin, { OptionType } from "@utils/types";
 import { findByPropsLazy } from "@webpack";
@@ -52,6 +52,7 @@ type Config = {
     debug: boolean;
     debug_message: string;
     blocked_by_dom: boolean;
+    plugin_locked: boolean;
 };
 
 type Rule = {
@@ -213,7 +214,8 @@ const defaultLocalConfig: LocalConfig = {
         censored_replacement: "*",
         debug: false,
         debug_message: DEFAULT_DEBUG_MESSAGE,
-        blocked_by_dom: false
+        blocked_by_dom: false,
+        plugin_locked: false
     },
     rules: [],
     rules_groups: [],
@@ -371,6 +373,7 @@ function mergeLocalConfig(raw: unknown): LocalConfig {
     // The loopback rejects an empty replacement (400); fall back while the field is being cleared/retyped.
     if (!mergedConfig.censored_replacement) mergedConfig.censored_replacement = defaultLocalConfig.config.censored_replacement;
     if (typeof mergedConfig.debug_message !== "string") mergedConfig.debug_message = DEFAULT_DEBUG_MESSAGE;
+    if (typeof mergedConfig.plugin_locked !== "boolean") mergedConfig.plugin_locked = false;
 
     return {
         config: mergedConfig,
@@ -457,12 +460,22 @@ function configLogSummary(config: LocalConfig) {
     };
 }
 
+// The config's plugin lock is Vencord's `required`: a locked plugin can't be turned off and starts
+// even if it was. Vencord decides that before the config loads, so the lock is also kept in this
+// plugin's Vencord settings and read from there when the plugin is defined.
+function applyPluginLock(config: LocalConfig) {
+    const locked = config.config.plugin_locked === true;
+    plugin.required = locked;
+    if (settings.store.pluginLocked !== locked) settings.store.pluginLocked = locked;
+}
+
 async function readLocalConfig(): Promise<LocalConfig> {
     const userId = currentUser().id;
     const payload = activeLoopbackTransport === "desktop_http"
         ? await readDesktopLoopbackConfig(userId)
         : readInAppLoopbackConfig(userId);
     interceptConfig = payload;
+    applyPluginLock(payload);
     return payload;
 }
 
@@ -471,12 +484,14 @@ async function saveLocalConfig(userId: string, config: LocalConfig) {
         await saveDesktopLoopbackConfig(userId, config);
         const refreshed = await readDesktopLoopbackConfig(userId);
         interceptConfig = refreshed;
+        applyPluginLock(refreshed);
         return refreshed;
     } else {
         await saveInAppLoopbackConfig(userId, config);
         await syncInAppLoopback(homeRelayUrl(), userId).catch(() => {});
         const refreshed = readInAppLoopbackConfig(userId);
         interceptConfig = refreshed;
+        applyPluginLock(refreshed);
         return refreshed;
     }
 }
@@ -586,6 +601,7 @@ function startDesktopConfigBackgroundSync() {
                 if (!update) continue;
                 lastRevision = Math.max(lastRevision, Math.floor(update.revision));
                 interceptConfig = update.config;
+                applyPluginLock(update.config);
             } catch (err) {
                 console.warn(`${LOG_PREFIX} config watch failed`, err);
                 await waitMs(2000);
@@ -3253,6 +3269,46 @@ function ConfigPanel(props: any) {
                             {editableConfig.config.blocked_by_dom ? "Sub Control Blocked" : "Sub Control Allowed"}
                         </span>
                     </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px", marginTop: "6px", flexWrap: "wrap" }}>
+                        <button
+                            style={buttonStyle}
+                            onClick={() => {
+                                setEditableConfig(prev => ({
+                                    ...prev,
+                                    config: { ...prev.config, plugin_locked: !prev.config.plugin_locked }
+                                }));
+                            }}
+                        >
+                            {editableConfig.config.plugin_locked ? "Unlock Plugin" : "Lock Plugin On"}
+                        </button>
+                        <span style={{ color: editableConfig.config.plugin_locked ? "#da373c" : "#3ba55d", fontWeight: 600 }}>
+                            {editableConfig.config.plugin_locked ? "Plugin locked on" : "Plugin can be turned off"}
+                        </span>
+                    </div>
+                </CollapsibleSection>
+            )}
+
+            {isOwnProfile && (
+                <CollapsibleSection id="plugin-lock" title="Plugin Lock">
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px", marginTop: "6px", flexWrap: "wrap" }}>
+                        {editableConfig.config.plugin_locked ? (
+                            <span style={{ color: "#da373c", fontWeight: 600 }}>
+                                Locked on: Vencord can't turn this plugin off. Only an allowed editor can unlock it.
+                            </span>
+                        ) : (
+                            <>
+                                <button
+                                    style={buttonStyle}
+                                    onClick={() => {
+                                        setEditableConfig(prev => ({ ...prev, config: { ...prev.config, plugin_locked: true } }));
+                                    }}
+                                >
+                                    Lock Plugin On
+                                </button>
+                                <span style={{ color: "#b5bac1" }}>Once locked, only an allowed editor can unlock it.</span>
+                            </>
+                        )}
+                    </div>
                 </CollapsibleSection>
             )}
 
@@ -3956,11 +4012,17 @@ const settings = definePluginSettings({
     collapsedSections: {
         type: OptionType.CUSTOM,
         default: {} as Record<string, boolean>
+    },
+    // The config's plugin lock as last loaded, for Vencord to see at start (see applyPluginLock).
+    pluginLocked: {
+        type: OptionType.CUSTOM,
+        default: false
     }
 });
 
 const plugin = definePlugin({
     name: "key-intercept",
+    required: Settings.plugins["key-intercept"]?.pluginLocked === true,
     description: "Original key-intercept behavior with self-hosted loopback/relay config",
     authors: [{ name: "Tom", id: 277137325342064640n }],
     settings,
