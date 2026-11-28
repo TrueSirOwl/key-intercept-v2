@@ -1577,7 +1577,16 @@ fn validate_config_shape(value: &Value) -> Result<(), String> {
         "debug",
         "blocked_by_dom",
     ];
-    if !has_keys(config, &config_keys, &["debug_message", "plugin_locked"]) {
+    let optional_config_keys = [
+        "debug_message",
+        "plugin_locked",
+        "safeword",
+        "safeword_duration",
+        "safeword_started",
+        "safeword_end",
+        "safeword_stopped",
+    ];
+    if !has_keys(config, &config_keys, &optional_config_keys) {
         return Err("config.config has unexpected or missing fields".to_string());
     }
 
@@ -1686,6 +1695,11 @@ mod tests {
         config["config"]["debug_message"] = serde_json::json!("(was: {original})");
         assert!(validate_config_shape(&config).is_ok());
         config["config"]["plugin_locked"] = serde_json::json!(true);
+        config["config"]["safeword"] = serde_json::json!("red");
+        config["config"]["safeword_duration"] = serde_json::json!("1h");
+        config["config"]["safeword_started"] = serde_json::json!("1970-01-01T00:00:00.000Z");
+        config["config"]["safeword_end"] = serde_json::json!("1970-01-01T00:00:00.000Z");
+        config["config"]["safeword_stopped"] = serde_json::json!("1970-01-01T00:00:00.000Z");
         assert!(validate_config_shape(&config).is_ok());
         config["config"]["surprise"] = serde_json::json!(true);
         assert!(validate_config_shape(&config).is_err());

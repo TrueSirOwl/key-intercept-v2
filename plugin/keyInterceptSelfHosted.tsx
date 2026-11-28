@@ -53,6 +53,11 @@ type Config = {
     debug_message: string;
     blocked_by_dom: boolean;
     plugin_locked: boolean;
+    safeword: string;
+    safeword_duration: string;
+    safeword_started: string;
+    safeword_end: string;
+    safeword_stopped: string;
 };
 
 type Rule = {
@@ -215,7 +220,12 @@ const defaultLocalConfig: LocalConfig = {
         debug: false,
         debug_message: DEFAULT_DEBUG_MESSAGE,
         blocked_by_dom: false,
-        plugin_locked: false
+        plugin_locked: false,
+        safeword: "",
+        safeword_duration: "1h",
+        safeword_started: epoch,
+        safeword_end: epoch,
+        safeword_stopped: epoch
     },
     rules: [],
     rules_groups: [],
@@ -374,6 +384,9 @@ function mergeLocalConfig(raw: unknown): LocalConfig {
     if (!mergedConfig.censored_replacement) mergedConfig.censored_replacement = defaultLocalConfig.config.censored_replacement;
     if (typeof mergedConfig.debug_message !== "string") mergedConfig.debug_message = DEFAULT_DEBUG_MESSAGE;
     if (typeof mergedConfig.plugin_locked !== "boolean") mergedConfig.plugin_locked = false;
+    for (const key of ["safeword", "safeword_duration", "safeword_started", "safeword_end", "safeword_stopped"] as const) {
+        if (typeof mergedConfig[key] !== "string") mergedConfig[key] = defaultLocalConfig.config[key];
+    }
 
     return {
         config: mergedConfig,
@@ -708,9 +721,15 @@ function readMobileState(ownerId: string): MobilePersistedState {
 }
 
 function writeMobileState(state: MobilePersistedState) {
+    const config = mergeLocalConfig(state.config);
+    config.config = withSafewordKept(
+        readMobileState(state.owner_discord_id).config.config,
+        config.config,
+        !isDiscordId(state.last_writer_id) || state.last_writer_id === state.owner_discord_id
+    );
     const normalized: MobilePersistedState = {
         owner_discord_id: state.owner_discord_id,
-        config: mergeLocalConfig(state.config),
+        config,
         allowed_editors: state.allowed_editors.filter(isDiscordId),
         revision: Math.max(0, Math.floor(state.revision)),
         last_writer_id: isDiscordId(state.last_writer_id) ? state.last_writer_id : state.owner_discord_id
@@ -1764,6 +1783,64 @@ function isLink(word: string): boolean {
 
 function shouldApply(endIso: string): boolean {
     return Date.now() <= new Date(endIso).getTime();
+}
+
+// Whether a message is exactly the safeword, ignoring case and surrounding spaces.
+function isSafeword(message: string, safeword: string): boolean {
+    const normalize = (text: string) => String(text ?? "").normalize("NFKC").trim().toLowerCase();
+    const word = normalize(safeword);
+    return word !== "" && normalize(message) === word;
+}
+
+// The safeword and its pause are the owner's alone: saves by others keep them as they were. A save's
+// pause counts only if it started after the stored one, and the owner's stop only moves later, so a
+// save from a panel or device that hasn't seen the latest pause can't end, stop or restart it. The
+// loopback's store does the same for the desktop config.
+function withSafewordKept(stored: Config, incoming: Config, byOwner: boolean): Config {
+    const kept = byOwner ? incoming : stored;
+    const pause = byOwner && Date.parse(incoming.safeword_started) > (Date.parse(stored.safeword_started) || 0) ? incoming : stored;
+    const stopped = byOwner && Date.parse(incoming.safeword_stopped) > (Date.parse(stored.safeword_stopped) || 0) ? incoming : stored;
+    return {
+        ...incoming,
+        safeword: kept.safeword,
+        safeword_duration: kept.safeword_duration,
+        safeword_started: pause.safeword_started,
+        safeword_end: pause.safeword_end,
+        safeword_stopped: stopped.safeword_stopped
+    };
+}
+
+// Running unless the owner stopped it after it started.
+function isSafewordPaused(config: Config): boolean {
+    return shouldApply(config.safeword_end) && !(Date.parse(config.safeword_stopped) >= Date.parse(config.safeword_started));
+}
+
+const DEFAULT_SAFEWORD_SECONDS = 3600;
+
+// Called for every message before anything changes it. While the safeword's pause runs nothing is
+// changed; a message that is just the safeword goes out unchanged and starts (or extends) the pause.
+function safewordPausesMessage(message: string): boolean {
+    const config = interceptConfig?.config;
+    if (!config) return false;
+    if (isSafewordPaused(config)) return true;
+    if (!isSafeword(message, config.safeword)) return false;
+
+    const seconds = parseDuration(config.safeword_duration) ?? DEFAULT_SAFEWORD_SECONDS;
+    // Always after the last pause and stop, so it counts as the newer pause.
+    const startMs = Math.max(Date.now(), (Date.parse(config.safeword_started) || 0) + 1, (Date.parse(config.safeword_stopped) || 0) + 1);
+    const pause = { safeword_started: new Date(startMs).toISOString(), safeword_end: new Date(startMs + seconds * 1000).toISOString() };
+    interceptConfig = { ...interceptConfig, config: { ...config, ...pause } };
+    console.info(`${LOG_PREFIX} safeword: paused until ${pause.safeword_end}`);
+    ruleActionSaveQueue = ruleActionSaveQueue.then(async () => {
+        const userId = currentUser().id;
+        const latest = activeLoopbackTransport === "desktop_http"
+            ? await readDesktopLoopbackConfig(userId)
+            : readInAppLoopbackConfig(userId);
+        await saveLocalConfig(userId, { ...latest, config: { ...latest.config, ...pause } });
+        // saveLocalConfig reloaded interceptConfig from the saved config; keep what fired since.
+        interceptConfig = applyFiredRuleActions(interceptConfig, pendingRuleActions);
+    }).catch(err => console.error(`${LOG_PREFIX} saving the safeword pause failed`, err));
+    return true;
 }
 
 function shouldApplyRules(config: Config): boolean {
@@ -3285,6 +3362,48 @@ function ConfigPanel(props: any) {
                             {editableConfig.config.plugin_locked ? "Plugin locked on" : "Plugin can be turned off"}
                         </span>
                     </div>
+                    {isSafewordPaused(editableConfig.config) && (
+                        <p style={{ margin: "6px 0 0 0", color: "#f0b232", fontWeight: 600 }}>
+                            Turned off by their safeword: {formatTimeoutStatus(editableConfig.config.safeword_end, nowMs)} left
+                        </p>
+                    )}
+                </CollapsibleSection>
+            )}
+
+            {isOwnProfile && (
+                <CollapsibleSection id="safeword" title="Safeword">
+                    <p style={{ margin: "6px 0 0 0", color: "#b5bac1" }}>
+                        Sending just the safeword as a message sends it unchanged and turns everything off for the time below,
+                        or until you turn it back on. Only you can change these.
+                    </p>
+                    <div style={{ display: "grid", gap: "6px", marginTop: "6px" }}>
+                        <label>Safeword<input style={inputStyle} value={editableConfig.config.safeword} placeholder="none" onChange={e => {
+                            const safeword = e.currentTarget.value;
+                            setEditableConfig(prev => ({ ...prev, config: { ...prev.config, safeword } }));
+                        }} /></label>
+                        <label>Turned off for (e.g. 30m, 1h, 1d)<input style={inputStyle} value={editableConfig.config.safeword_duration} onChange={e => {
+                            const safeword_duration = e.currentTarget.value;
+                            setEditableConfig(prev => ({ ...prev, config: { ...prev.config, safeword_duration } }));
+                        }} /></label>
+                        {parseDuration(editableConfig.config.safeword_duration) === null && (
+                            <span style={{ color: "#f23f43" }}>Not a duration: 1h is used.</span>
+                        )}
+                        {isSafewordPaused(editableConfig.config) && (
+                            <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                                <span style={{ color: "#f0b232", fontWeight: 600 }}>
+                                    Turned off by the safeword: {formatTimeoutStatus(editableConfig.config.safeword_end, nowMs)} left
+                                </span>
+                                <button
+                                    style={buttonStyle}
+                                    onClick={() => {
+                                        setEditableConfig(prev => ({ ...prev, config: { ...prev.config, safeword_stopped: new Date(Math.max(Date.now(), Date.parse(prev.config.safeword_started) || 0)).toISOString() } }));
+                                    }}
+                                >
+                                    Turn Back On
+                                </button>
+                            </div>
+                        )}
+                    </div>
                 </CollapsibleSection>
             )}
 
@@ -4048,6 +4167,7 @@ const plugin = definePlugin({
         clearTimeout(relaySettingTimer);
     },
     onBeforeMessageSend(channelId: string, msg: { content: string }) {
+        if (safewordPausesMessage(msg.content)) return;
         const channel = ChannelStore?.getChannel?.(channelId);
         if (!channel || !interceptConfig?.config) return;
 

@@ -291,6 +291,23 @@ impl ConfigStore {
         {
             config.config.plugin_locked = current;
         }
+        // The safeword and its pause are the owner's alone. A save's pause counts only if it started
+        // after the stored one and the owner's stop only moves later, so a save from a panel or
+        // device that hasn't seen the latest pause can't end, stop or restart it. The plugins write
+        // these timestamps in one format (toISOString), so the later one also sorts last.
+        let stored = &state.config.config;
+        let by_owner = editor_id == state.owner_discord_id;
+        if !by_owner {
+            config.config.safeword = stored.safeword.clone();
+            config.config.safeword_duration = stored.safeword_duration.clone();
+        }
+        if !by_owner || config.config.safeword_started <= stored.safeword_started {
+            config.config.safeword_started = stored.safeword_started.clone();
+            config.config.safeword_end = stored.safeword_end.clone();
+        }
+        if !by_owner || config.config.safeword_stopped < stored.safeword_stopped {
+            config.config.safeword_stopped = stored.safeword_stopped.clone();
+        }
         state.config = config;
         state.revision = state.revision.saturating_add(1);
         self.persist(&state).await?;
@@ -481,6 +498,52 @@ mod tests {
 
         store.update_config("editor", with(Some(false), "#"), None).await.unwrap();
         assert_eq!(locked().await, Some(false), "an allowed editor can unlock it");
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_sets_the_safeword_and_a_stale_save_keeps_its_pause() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let store = ConfigStore::load_or_create(&path, "owner".to_string())
+            .await
+            .unwrap();
+        store.add_editor("owner", "editor".to_string()).await.unwrap();
+        let epoch = "1970-01-01T00:00:00.000Z";
+        let with = |safeword: &str, started: &str, end: &str, stopped: &str| {
+            let mut config = LocalConfig::default();
+            config.config.safeword = safeword.to_string();
+            config.config.safeword_duration = "2h".to_string();
+            config.config.safeword_started = started.to_string();
+            config.config.safeword_end = end.to_string();
+            config.config.safeword_stopped = stopped.to_string();
+            config
+        };
+        let pause = |c: &Config| (c.safeword_started.clone(), c.safeword_end.clone(), c.safeword_stopped.clone());
+        let saved = || async { store.get().await.config.config };
+        let (t1, t1_end) = ("2026-11-28T16:00:00.000Z", "2026-11-28T18:00:00.000Z");
+
+        store.update_config("owner", with("red", t1, t1_end, epoch), None).await.unwrap();
+        assert_eq!(saved().await.safeword, "red");
+
+        store.update_config("owner", with("red", epoch, epoch, epoch), None).await.unwrap();
+        assert_eq!(pause(&saved().await), (t1.into(), t1_end.into(), epoch.into()), "a stale save doesn't end the pause");
+
+        let mut editors = with("", "2026-11-28T17:00:00.000Z", epoch, "2026-11-28T17:00:00.000Z");
+        editors.config.safeword_duration = "1s".to_string();
+        store.update_config("editor", editors, None).await.unwrap();
+        let after_editor = saved().await;
+        assert_eq!((after_editor.safeword.as_str(), after_editor.safeword_duration.as_str()), ("red", "2h"), "an editor can't change the safeword");
+        assert_eq!(pause(&after_editor), (t1.into(), t1_end.into(), epoch.into()), "or end or stop its pause");
+
+        let stopped_at = "2026-11-28T16:30:00.000Z";
+        store.update_config("owner", with("red", t1, t1_end, stopped_at), None).await.unwrap();
+        assert_eq!(saved().await.safeword_stopped, stopped_at, "the owner can stop it");
+        store.update_config("owner", with("red", t1, t1_end, epoch), None).await.unwrap();
+        assert_eq!(saved().await.safeword_stopped, stopped_at, "a stale save doesn't restart it");
+
+        let (t2, t2_end) = ("2026-11-28T16:40:00.000Z", "2026-11-28T16:45:00.000Z");
+        store.update_config("owner", with("red", t2, t2_end, stopped_at), None).await.unwrap();
+        assert_eq!(pause(&saved().await), (t2.into(), t2_end.into(), stopped_at.into()), "a newer pause counts, even a shorter one");
     }
 
     #[tokio::test]
