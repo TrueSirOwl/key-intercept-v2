@@ -26,6 +26,20 @@ pub struct Config {
     /// None: sent by a plugin from before the lock, which leaves it as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_locked: Option<bool>,
+    /// A message from the owner that is just the safeword goes out unchanged and pauses every change
+    /// for `safeword_duration` (like "1h" or "30m"); empty: no safeword. The pause runs from
+    /// `safeword_started` to `safeword_end` unless the owner stopped it (`safeword_stopped` at or
+    /// after its start). Only the owner can change these; see the store.
+    #[serde(default)]
+    pub safeword: String,
+    #[serde(default = "default_safeword_duration")]
+    pub safeword_duration: String,
+    #[serde(default = "default_epoch")]
+    pub safeword_started: String,
+    #[serde(default = "default_epoch")]
+    pub safeword_end: String,
+    #[serde(default = "default_epoch")]
+    pub safeword_stopped: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -151,6 +165,11 @@ impl Default for LocalConfig {
                 debug_message: default_debug_message(),
                 blocked_by_dom: false,
                 plugin_locked: None,
+                safeword: String::new(),
+                safeword_duration: default_safeword_duration(),
+                safeword_started: default_epoch(),
+                safeword_end: default_epoch(),
+                safeword_stopped: default_epoch(),
             },
             rules: vec![],
             rules_groups: vec![],
@@ -234,6 +253,14 @@ fn default_group_name() -> String {
 
 fn default_debug_message() -> String {
     "(original message: {original})".to_string()
+}
+
+fn default_safeword_duration() -> String {
+    "1h".to_string()
+}
+
+fn default_epoch() -> String {
+    "1970-01-01T00:00:00.000Z".to_string()
 }
 
 fn default_true() -> bool {

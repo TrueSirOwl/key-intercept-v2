@@ -36,6 +36,7 @@ const makeHarness = source => new Function(`
     ${source}
     return {
         mergeLocalConfig, applyRuleAction, applyRules, applyHeldRuleActions, withoutDanglingRuleActions, parseDuration,
+        isSafeword, withSafewordKept, safewordPausesMessage, isSafewordPaused,
         load(config) { stored = config; interceptConfig = mergeLocalConfig(config); },
         get config() { return interceptConfig; },
         get stored() { return stored; },
@@ -266,6 +267,64 @@ assert.equal(harness.parseDuration("5 minutes"), null);
         const chance = hermesHarness.mergeLocalConfig(hermesHarness.stored).rules.find(rule => rule.id === 6).chance_to_apply;
         assert.equal(chance, expected, "each decrease starts from rule 6's current chance");
     }
+}
+
+
+// The safeword: sent on its own it goes out unchanged and pauses every change for its time.
+{
+    const h = harness;
+    const { isSafeword, withSafewordKept, safewordPausesMessage, isSafewordPaused } = h;
+    const pick = c => [c.safeword_started, c.safeword_end, c.safeword_stopped];
+    assert.equal(isSafeword("red", "red"), true);
+    assert.equal(isSafeword(" RED ", "red"), true, "any case, surrounding spaces ignored");
+    assert.equal(isSafeword("the car was red", "red"), false, "only the safeword on its own");
+    assert.equal(isSafeword("red.", "red"), false);
+    assert.equal(isSafeword("redo", "red"), false);
+    assert.equal(isSafeword("stop now", "stop now"), true, "several words");
+    assert.equal(isSafeword("", ""), false, "no safeword: never");
+    assert.equal(isSafeword("  ", "  "), false);
+
+    const base = h.mergeLocalConfig({ rules: [{ id: 4, rule_regex: "a", rule_replacement: "b", enabled: true, chance_to_apply: 1, group_id: 2 }], rules_groups: [{ id: 2, enabled: true, timeout_end: farFuture }] });
+    const config = { ...base, config: { ...base.config, rules_end: farFuture, safeword: "red", safeword_duration: "30m" } };
+    h.load(config);
+    assert.equal(h.applyRules("a"), "b", "changes apply before the safeword");
+    const before = Date.now();
+    assert.equal(safewordPausesMessage("red"), true, "the safeword's message isn't changed");
+    const end = Date.parse(h.config.config.safeword_end);
+    assert.ok(end >= before + 1800_000 && end <= Date.now() + 1800_000, "paused for the configured time");
+    assert.equal(safewordPausesMessage("a"), true, "nothing is changed while paused");
+    await h.saved();
+    assert.equal(Date.parse(h.stored.config.safeword_end), end, "the pause is saved");
+
+    const stored = h.config.config;
+    const stale = { ...config.config, safeword: "red" };
+    assert.deepEqual(pick(withSafewordKept(stored, stale, true)), pick(stored), "a stale save doesn't end the pause");
+    const editors = withSafewordKept(stored, { ...stored, safeword: "", safeword_duration: "1s", safeword_started: iso(end), safeword_end: epoch, safeword_stopped: iso(end) }, false);
+    assert.deepEqual([editors.safeword, editors.safeword_duration], ["red", "30m"], "others can't change the safeword");
+    assert.deepEqual(pick(editors), pick(stored), "or end or stop its pause");
+    assert.equal(withSafewordKept(stored, { ...stored, safeword: "blue" }, true).safeword, "blue", "the owner can");
+
+    // Turning it back on: only the owner, and a stale save neither stops nor restarts it.
+    const stop = { ...stored, safeword_stopped: iso(Date.now()) };
+    const stopped = withSafewordKept(stored, stop, true);
+    assert.equal(isSafewordPaused(stored), true);
+    assert.equal(isSafewordPaused(stopped), false, "the owner turns it back on");
+    assert.equal(withSafewordKept(stored, stop, false).safeword_stopped, epoch, "others can't");
+    assert.equal(withSafewordKept(stopped, stored, true).safeword_stopped, stopped.safeword_stopped, "a stale save doesn't restart it");
+    // A new pause after that counts, even right away and even with a shorter duration.
+    h.load({ ...config, config: { ...stopped, safeword_duration: "5m" } });
+    assert.equal(safewordPausesMessage("a"), false, "changes apply again once it's back on");
+    assert.equal(safewordPausesMessage("red"), true, "the safeword starts a new pause");
+    assert.equal(isSafewordPaused(h.config.config), true);
+    assert.ok(Date.parse(h.config.config.safeword_end) < end, "for the new, shorter time");
+    assert.equal(isSafewordPaused(withSafewordKept(stopped, h.config.config, true)), true, "and the store keeps it");
+    await h.saved();
+
+    h.load({ ...config, config: { ...config.config, safeword_duration: "soon" } });
+    const fallbackStart = Date.now();
+    safewordPausesMessage("red");
+    assert.ok(Date.parse(h.config.config.safeword_end) >= fallbackStart + 3600_000, "a duration that doesn't parse pauses for 1h");
+    await h.saved();
 }
 
 console.log("rule actions test passed");
