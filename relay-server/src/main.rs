@@ -317,6 +317,7 @@ async fn main() -> Result<()> {
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/config-check", post(check_config))
         .route("/register", post(register_peer))
         .route("/users", get(list_users))
         .route(
@@ -375,6 +376,21 @@ async fn main() -> Result<()> {
 
 async fn health() -> &'static str {
     "ok"
+}
+
+#[derive(Deserialize)]
+struct ConfigCheckPayload {
+    config: Value,
+}
+
+/// Lets a plugin see whether this relay accepts its config shape, so the plugin can mark a relay
+/// on an older version (which would refuse its edits) as outdated. Relays from before this
+/// endpoint answer 404.
+async fn check_config(Json(payload): Json<ConfigCheckPayload>) -> impl IntoResponse {
+    match validate_config_shape(&payload.config) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: err })).into_response(),
+    }
 }
 
 async fn register_peer(
@@ -1671,6 +1687,17 @@ mod tests {
         assert!(validate_config_shape(&config).is_ok());
         config["config"]["surprise"] = serde_json::json!(true);
         assert!(validate_config_shape(&config).is_err());
+    }
+
+    #[tokio::test]
+    async fn check_config_reports_whether_the_shape_is_accepted() {
+        let check = |config: Value| async move {
+            check_config(Json(ConfigCheckPayload { config })).await.into_response().status()
+        };
+        assert_eq!(check(sample_config()).await, StatusCode::NO_CONTENT);
+        let mut newer = sample_config();
+        newer["config"]["surprise"] = serde_json::json!(true);
+        assert_eq!(check(newer).await, StatusCode::BAD_REQUEST, "a field this relay doesn't know");
     }
 
     #[tokio::test]
