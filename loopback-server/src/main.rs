@@ -44,19 +44,24 @@ struct AppState {
     relay: RelaySetting,
 }
 
-/// The relay the bridge registers with. The Discord plugin sets it from its "Public relay URL"
-/// setting, so changing that setting is enough to move to another relay. It is saved in a file
-/// next to the config and wins over RELAY_SERVER_URL (the installer's choice) after a restart.
+/// The relays the bridge registers with, so people on any of them can reach this machine's config.
+/// The Discord plugin sets them from its "Relay URLs" setting, so changing that setting is enough
+/// to move to other relays. They are saved in a file next to the config (one per line) and win over
+/// RELAY_SERVER_URL (the installer's choice) after a restart. Empty: no relay.
 #[derive(Clone)]
 struct RelaySetting {
-    url: Arc<watch::Sender<Option<String>>>,
+    urls: Arc<watch::Sender<Vec<String>>>,
     file: PathBuf,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RelayPayload {
-    relay_url: String,
+    #[serde(default)]
+    relay_urls: Vec<String>,
+    /// Sent by plugins from before multiple relays.
+    #[serde(default)]
+    relay_url: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -168,11 +173,11 @@ async fn main() -> Result<()> {
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(35491);
-    let env_relay_server_url = std::env::var("RELAY_SERVER_URL")
+    let env_relay_server_urls = std::env::var("RELAY_SERVER_URL")
         .ok()
-        .map(|value| value.trim().trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())
-        .or_else(developer_default_relay_url);
+        .and_then(|value| parse_relay_list(&value))
+        .or_else(|| developer_default_relay_url().map(|url| vec![url]))
+        .unwrap_or_default();
     let shared_token = std::env::var("LOOPBACK_SHARED_TOKEN")
         .ok()
         .map(|value| value.trim().to_string())
@@ -184,14 +189,14 @@ async fn main() -> Result<()> {
     info!("using config path {}", config_path.display());
 
     let relay_file = relay_setting_path(&config_path);
-    let saved_relay_server_url = tokio::fs::read_to_string(&relay_file)
+    let saved_relay_server_urls = tokio::fs::read_to_string(&relay_file)
         .await
         .ok()
-        .and_then(|saved| normalize_relay_url(&saved));
-    let (relay_url, relay_url_changes) =
-        watch::channel(saved_relay_server_url.or(env_relay_server_url));
+        .and_then(|saved| parse_relay_list(&saved));
+    let (relay_urls, relay_url_changes) =
+        watch::channel(saved_relay_server_urls.unwrap_or(env_relay_server_urls));
     let relay = RelaySetting {
-        url: Arc::new(relay_url),
+        urls: Arc::new(relay_urls),
         file: relay_file,
     };
 
@@ -249,7 +254,28 @@ fn normalize_relay_url(raw: &str) -> Option<String> {
         .then(|| trimmed.to_string())
 }
 
-/// Lets the owner's Discord plugin move this machine to another relay.
+/// Every URL normalized, duplicates dropped, in order; None if any isn't an http(s) URL.
+fn normalize_relay_urls<'a>(raw: impl IntoIterator<Item = &'a str>) -> Option<Vec<String>> {
+    let mut urls: Vec<String> = Vec::new();
+    for value in raw {
+        let url = normalize_relay_url(value)?;
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    Some(urls)
+}
+
+/// Relay URLs separated by whitespace, commas or lines; None if there are none or one is invalid.
+fn parse_relay_list(text: &str) -> Option<Vec<String>> {
+    normalize_relay_urls(
+        text.split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|value| !value.is_empty()),
+    )
+    .filter(|urls| !urls.is_empty())
+}
+
+/// Lets the owner's Discord plugin choose the relays this machine registers with.
 async fn put_relay(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -270,18 +296,24 @@ async fn put_relay(
     if requester_id != state.store.get().await.owner_discord_id {
         return error(StatusCode::FORBIDDEN, "only the owner can change the relay");
     }
-    let Some(relay_url) = normalize_relay_url(&payload.relay_url) else {
-        return error(StatusCode::BAD_REQUEST, "relay_url must be an http(s) URL");
+    let requested = payload
+        .relay_urls
+        .iter()
+        .chain(payload.relay_url.iter())
+        .map(String::as_str);
+    let Some(relay_urls) = normalize_relay_urls(requested).filter(|urls| !urls.is_empty()) else {
+        return error(StatusCode::BAD_REQUEST, "relay_urls must be http(s) URLs");
     };
-    if state.relay.url.borrow().as_deref() == Some(relay_url.as_str()) {
+    if *state.relay.urls.borrow() == relay_urls {
         return StatusCode::NO_CONTENT.into_response();
     }
-    if let Err(err) = tokio::fs::write(&state.relay.file, format!("{relay_url}\n")).await {
-        error!("saving relay URL to {} failed: {}", state.relay.file.display(), err);
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "failed to save relay URL");
+    let saved = relay_urls.iter().map(|url| format!("{url}\n")).collect::<String>();
+    if let Err(err) = tokio::fs::write(&state.relay.file, saved).await {
+        error!("saving relay URLs to {} failed: {}", state.relay.file.display(), err);
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "failed to save relay URLs");
     }
-    info!("relay changed to {} by the plugin", relay_url);
-    state.relay.url.send_replace(Some(relay_url));
+    info!("relays changed to {} by the plugin", relay_urls.join(", "));
+    state.relay.urls.send_replace(relay_urls);
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -537,32 +569,34 @@ fn discord_cors_layer() -> CorsLayer {
         .allow_headers([CONTENT_TYPE, HeaderName::from_static("x-discord-user-id")])
 }
 
-/// Runs the relay bridge for the current relay URL and starts it over on the new relay whenever
-/// the URL changes.
+/// Runs one relay bridge per relay URL and starts them over on the new relays whenever the URLs
+/// change.
 async fn run_relay_bridge_supervisor(
     store: ConfigStore,
     owner_discord_id: String,
-    mut relay_url: watch::Receiver<Option<String>>,
+    mut relay_urls: watch::Receiver<Vec<String>>,
     shared_token: Option<String>,
     loopback_port: u16,
 ) {
     loop {
-        let current = relay_url.borrow_and_update().clone();
-        let Some(url) = current else {
+        let urls = relay_urls.borrow_and_update().clone();
+        if urls.is_empty() {
             warn!("relay bridge disabled: no relay URL set");
-            if relay_url.changed().await.is_err() {
-                return;
-            }
-            continue;
-        };
-        info!("relay bridge enabled for {}", url);
-        tokio::select! {
-            _ = run_relay_bridge(store.clone(), owner_discord_id.clone(), url, shared_token.clone(), loopback_port) => {}
-            changed = relay_url.changed() => {
-                if changed.is_err() {
-                    return;
-                }
-            }
+        }
+        // Dropping the set at the end of this iteration stops its bridges.
+        let mut bridges = tokio::task::JoinSet::new();
+        for url in urls {
+            info!("relay bridge enabled for {}", url);
+            bridges.spawn(run_relay_bridge(
+                store.clone(),
+                owner_discord_id.clone(),
+                url,
+                shared_token.clone(),
+                loopback_port,
+            ));
+        }
+        if relay_urls.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -891,6 +925,20 @@ mod tests {
         assert_eq!(normalize_relay_url(""), None);
     }
 
+    #[test]
+    fn parse_relay_list_reads_one_or_more_urls() {
+        assert_eq!(
+            parse_relay_list("https://a.example/ki-relay/\n"),
+            Some(vec!["https://a.example/ki-relay".to_string()])
+        );
+        assert_eq!(
+            parse_relay_list(" https://a.example, http://127.0.0.1:46001\nhttps://a.example/ "),
+            Some(vec!["https://a.example".to_string(), "http://127.0.0.1:46001".to_string()])
+        );
+        assert_eq!(parse_relay_list("https://a.example example.org"), None);
+        assert_eq!(parse_relay_list(" \n"), None);
+    }
+
     #[tokio::test]
     async fn put_relay_lets_only_the_owner_switch_and_saves_the_choice() {
         let dir = tempdir().unwrap();
@@ -898,37 +946,52 @@ mod tests {
         let store = ConfigStore::load_or_create(config_path.clone(), "1".to_string())
             .await
             .unwrap();
-        let (sender, mut changes) = watch::channel(Some("https://old.example".to_string()));
+        let (sender, mut changes) = watch::channel(vec!["https://old.example".to_string()]);
         changes.borrow_and_update();
         let state = AppState {
             store,
             relay: RelaySetting {
-                url: Arc::new(sender),
+                urls: Arc::new(sender),
                 file: relay_setting_path(&config_path),
             },
         };
-        let put = |requester: Option<&str>, url: &str| {
+        let put = |requester: Option<&str>, payload: Value| {
             let mut headers = HeaderMap::new();
             if let Some(requester) = requester {
                 headers.insert("x-discord-user-id", HeaderValue::from_str(requester).unwrap());
             }
-            let payload = RelayPayload { relay_url: url.to_string() };
+            let payload: RelayPayload = serde_json::from_value(payload).unwrap();
             let state = state.clone();
             async move { put_relay(State(state), headers, Json(payload)).await.into_response().status() }
         };
+        let urls = |urls: &[&str]| serde_json::json!({ "relay_urls": urls });
 
-        assert_eq!(put(None, "https://new.example").await, StatusCode::UNAUTHORIZED);
-        assert_eq!(put(Some("2"), "https://new.example").await, StatusCode::FORBIDDEN);
-        assert_eq!(put(Some("1"), "not a url").await, StatusCode::BAD_REQUEST);
+        assert_eq!(put(None, urls(&["https://new.example"])).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(put(Some("2"), urls(&["https://new.example"])).await, StatusCode::FORBIDDEN);
+        assert_eq!(put(Some("1"), urls(&["https://new.example", "not a url"])).await, StatusCode::BAD_REQUEST);
+        assert_eq!(put(Some("1"), urls(&[])).await, StatusCode::BAD_REQUEST);
         assert!(!changes.has_changed().unwrap(), "rejected requests change nothing");
 
-        assert_eq!(put(Some("1"), "https://new.example/ki-relay/").await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            put(Some("1"), urls(&["https://new.example/ki-relay/", "https://other.example"])).await,
+            StatusCode::NO_CONTENT
+        );
         assert!(changes.has_changed().unwrap());
-        assert_eq!(changes.borrow_and_update().as_deref(), Some("https://new.example/ki-relay"));
+        let expected = vec!["https://new.example/ki-relay".to_string(), "https://other.example".to_string()];
+        assert_eq!(*changes.borrow_and_update(), expected);
         let saved = std::fs::read_to_string(dir.path().join("relay-url.txt")).unwrap();
-        assert_eq!(normalize_relay_url(&saved).as_deref(), Some("https://new.example/ki-relay"));
+        assert_eq!(parse_relay_list(&saved), Some(expected));
 
-        assert_eq!(put(Some("1"), "https://new.example/ki-relay").await, StatusCode::NO_CONTENT);
-        assert!(!changes.has_changed().unwrap(), "the same relay again doesn't restart the bridge");
+        assert_eq!(
+            put(Some("1"), urls(&["https://new.example/ki-relay", "https://other.example/"])).await,
+            StatusCode::NO_CONTENT
+        );
+        assert!(!changes.has_changed().unwrap(), "the same relays again don't restart the bridges");
+
+        assert_eq!(
+            put(Some("1"), serde_json::json!({ "relay_url": "https://legacy.example" })).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(*changes.borrow_and_update(), vec!["https://legacy.example".to_string()], "older plugins still switch");
     }
 }

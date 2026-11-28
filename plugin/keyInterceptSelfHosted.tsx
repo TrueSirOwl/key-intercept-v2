@@ -474,7 +474,7 @@ async function saveLocalConfig(userId: string, config: LocalConfig) {
         return refreshed;
     } else {
         await saveInAppLoopbackConfig(userId, config);
-        await syncInAppLoopback(settings.store.relayUrl, userId).catch(() => {});
+        await syncInAppLoopback(homeRelayUrl(), userId).catch(() => {});
         const refreshed = readInAppLoopbackConfig(userId);
         interceptConfig = refreshed;
         return refreshed;
@@ -495,7 +495,7 @@ async function getAllowedEditors(requesterId: string) {
 async function addAllowedEditor(requesterId: string, editorId: string) {
     if (activeLoopbackTransport === "in_app_mobile") {
         addInAppAllowedEditor(requesterId, editorId);
-        await uploadMobileSnapshot(settings.store.relayUrl, requesterId);
+        await uploadMobileSnapshot(homeRelayUrl(), requesterId);
         return;
     }
     const response = await fetch(`${LOOPBACK}/allowed-editors`, {
@@ -513,7 +513,7 @@ async function addAllowedEditor(requesterId: string, editorId: string) {
 async function removeAllowedEditor(requesterId: string, editorId: string) {
     if (activeLoopbackTransport === "in_app_mobile") {
         removeInAppAllowedEditor(requesterId, editorId);
-        await uploadMobileSnapshot(settings.store.relayUrl, requesterId);
+        await uploadMobileSnapshot(homeRelayUrl(), requesterId);
         return;
     }
     const response = await fetch(`${LOOPBACK}/allowed-editors/${encodeURIComponent(editorId)}`, {
@@ -719,7 +719,7 @@ async function saveInAppLoopbackConfig(ownerId: string, config: LocalConfig) {
         revision: state.revision + 1,
         last_writer_id: ownerId
     });
-    await uploadMobileSnapshot(settings.store.relayUrl, ownerId);
+    await uploadMobileSnapshot(homeRelayUrl(), ownerId);
 }
 
 function addInAppAllowedEditor(ownerId: string, editorId: string) {
@@ -782,23 +782,124 @@ function relayBaseUrl(relayUrl: string): string {
     }
 }
 
-// The relay setting is all it takes to move to another relay: Discord is asked to allow connections
-// to it (Vencord shows a confirmation, then Discord needs a restart), and the loopback is told to
-// register there, so others reach this user's config through the same relay.
-async function applyRelaySetting(relayUrl: string) {
-    const url = relayBaseUrl(relayUrl);
-    let parsed: URL;
-    try {
-        parsed = new URL(url);
-    } catch {
-        return;
+// The http(s) relays in the relay setting (separated by commas or spaces), in order, without
+// duplicates. The first is the home relay, where a phone without a loopback keeps its config.
+function relayUrls(setting: string): string[] {
+    const urls = String(setting ?? "").split(/[\s,]+/).filter(Boolean).map(relayBaseUrl).filter(url => {
+        try {
+            const { protocol } = new URL(url);
+            return protocol === "https:" || protocol === "http:";
+        } catch {
+            return false;
+        }
+    });
+    return [...new Set(urls)];
+}
+
+function homeRelayUrl(): string {
+    return relayUrls(settings.store.relayUrl)[0] ?? "";
+}
+
+// The edits the relay list in the plugin settings makes to the relay setting. Adding returns an
+// error to show instead when the input isn't one new relay. The last relay can't be removed: the
+// loopback needs at least one.
+function addRelayUrl(setting: string, input: string): { setting: string; } | { error: string; } {
+    const urls = relayUrls(setting);
+    const added = relayUrls(input);
+    if (added.length !== 1) return { error: "Enter one http(s) relay URL" };
+    if (urls.includes(added[0])) return { error: "That relay is already in the list" };
+    return { setting: [...urls, added[0]].join(", ") };
+}
+
+function removeRelayUrl(setting: string, url: string): string {
+    const urls = relayUrls(setting);
+    const kept = urls.filter(other => other !== url);
+    return (kept.length > 0 ? kept : urls).join(", ");
+}
+
+function makeHomeRelayUrl(setting: string, url: string): string {
+    const urls = relayUrls(setting);
+    return (urls.includes(url) ? [url, ...urls.filter(other => other !== url)] : urls).join(", ");
+}
+
+type RelayStatus = "blocked" | "unreachable" | "outdated" | "ok";
+
+// What the relay list shows for a relay. Discord only connects to hosts Vencord allows ("blocked"
+// until then). A relay that answers but has no config check, or refuses this plugin's config
+// shape, is on an older version and would refuse edits.
+async function checkRelay(url: string): Promise<RelayStatus> {
+    const csp = VencordNative?.csp;
+    if (csp && !isLoopbackHostname(new URL(url).hostname) && !await csp.isDomainAllowed(url, ["connect-src"])) {
+        return "blocked";
     }
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return;
+    try {
+        const health = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5000) });
+        if (!health.ok) return "unreachable";
+        const check = await fetch(`${url}/config-check`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ config: cloneDefaultConfig() }),
+            signal: AbortSignal.timeout(5000)
+        });
+        if (check.ok) return "ok";
+        return [400, 404, 405].includes(check.status) ? "outdated" : "unreachable";
+    } catch {
+        return "unreachable";
+    }
+}
+
+// The relay that last answered for each user, tried first next time.
+const relayByUser = new Map<string, string>();
+
+// Runs a request for someone else's config on each relay in turn until one knows them: a 404 means
+// that relay doesn't, and an unreachable relay (or one whose peer for them is gone) is skipped. A
+// 400 is a relay that can't take the request, say one on an older version refusing a config with
+// newer fields; it is refused before reaching their loopback, so the next relay is tried. Any other
+// answer, a 403 say, comes from their relay and is final.
+async function onUserRelay<T>(userId: string, request: (relayUrl: string) => Promise<T>): Promise<T> {
+    const urls = relayUrls(settings.store.relayUrl);
+    const known = relayByUser.get(userId);
+    const ordered = known && urls.includes(known) ? [known, ...urls.filter(url => url !== known)] : urls;
+    let rejected: unknown = null;
+    let unavailable: unknown = null;
+    let notFound: unknown = null;
+    for (const url of ordered) {
+        try {
+            const result = await request(url);
+            relayByUser.set(userId, url);
+            return result;
+        } catch (err) {
+            const status = parseErrorStatusCode(err);
+            if (status === 404) {
+                notFound ??= err;
+            } else if (status === 400) {
+                rejected ??= err;
+            } else if (status === null || status >= 500) {
+                unavailable ??= err;
+            } else {
+                relayByUser.set(userId, url);
+                throw err;
+            }
+        }
+    }
+    if (rejected ?? unavailable ?? notFound) throw rejected ?? unavailable ?? notFound;
+    throw Object.assign(new Error("No relay set: 404"), { status: 404 });
+}
+
+// The relay setting is all it takes to choose the relays: Discord is asked to allow connections to
+// each (Vencord shows a confirmation, then Discord needs a restart), and the loopback is told to
+// register with all of them, so others reach this user's config through any of them.
+async function applyRelaySetting(setting: string) {
+    const urls = relayUrls(setting);
+    if (urls.length === 0) return;
 
     const csp = VencordNative?.csp;
-    if (csp && !isLoopbackHostname(parsed.hostname) && !await csp.isDomainAllowed(url, ["connect-src"])) {
-        const result = await csp.requestAddOverride(url, ["connect-src"], "Key Intercept");
-        console.info(`${LOG_PREFIX} relay permission for ${parsed.host}: ${result}`);
+    for (const url of urls) {
+        const { hostname, host } = new URL(url);
+        if (csp && !isLoopbackHostname(hostname) && !await csp.isDomainAllowed(url, ["connect-src"])) {
+            const result = await csp.requestAddOverride(url, ["connect-src"], "Key Intercept");
+            console.info(`${LOG_PREFIX} relay permission for ${host}: ${result}`);
+        }
     }
 
     if (activeLoopbackTransport !== "desktop_http") return;
@@ -808,9 +909,9 @@ async function applyRelaySetting(relayUrl: string) {
             "content-type": "application/json",
             "x-discord-user-id": currentUser().id
         },
-        body: JSON.stringify({ relay_url: url })
+        body: JSON.stringify({ relay_urls: urls })
     });
-    if (!response.ok) throw new Error(`Failed switching the loopback to ${url}: ${response.status}`);
+    if (!response.ok) throw new Error(`Failed switching the loopback to ${urls.join(", ")}: ${response.status}`);
 }
 
 let relaySettingTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1041,6 +1142,33 @@ async function getAccessRequests(relayUrl: string, ownerId: string) {
     );
     if (!response.ok) throw new Error(`Failed loading access requests: ${response.status}`);
     return response.json() as Promise<{ requests: string[] }>;
+}
+
+// Which relays hold each pending request: a request reaches this account through whichever of its
+// relays the requester found it on, and is answered there.
+const accessRequestRelays = new Map<string, string[]>();
+
+async function getAllAccessRequests(ownerId: string) {
+    const urls = relayUrls(settings.store.relayUrl);
+    const results = await Promise.allSettled(urls.map(url => getAccessRequests(url, ownerId)));
+    accessRequestRelays.clear();
+    results.forEach((result, index) => {
+        if (result.status !== "fulfilled") return;
+        for (const requesterId of result.value.requests) {
+            accessRequestRelays.set(requesterId, [...accessRequestRelays.get(requesterId) ?? [], urls[index]]);
+        }
+    });
+    return { requests: [...accessRequestRelays.keys()] };
+}
+
+async function answerAccessRequest(
+    ownerId: string,
+    requesterId: string,
+    answer: (relayUrl: string, ownerId: string, requesterId: string) => Promise<void>
+) {
+    for (const url of accessRequestRelays.get(requesterId) ?? [homeRelayUrl()]) {
+        await answer(url, ownerId, requesterId);
+    }
 }
 
 async function approveAccessRequest(relayUrl: string, ownerId: string, requesterId: string) {
@@ -2387,12 +2515,12 @@ function ConfigPanel(props: any) {
             }
             if (isOwnProfile) {
                 if (activeLoopbackTransport === "in_app_mobile") {
-                    await syncInAppLoopback(settings.store.relayUrl, activeUserId).catch(() => {});
+                    await syncInAppLoopback(homeRelayUrl(), activeUserId).catch(() => {});
                 }
                 const [config, editors, requests] = await Promise.all([
                     readLocalConfig(),
                     getAllowedEditors(activeUserId),
-                    getAccessRequests(settings.store.relayUrl, activeUserId).catch(() => ({ requests: [] }))
+                    getAllAccessRequests(activeUserId)
                 ]);
                 if (!editedSinceStart()) updateFromConfig(config);
                 setAllowedEditors(editors.allowed_editors.sort());
@@ -2409,12 +2537,12 @@ function ConfigPanel(props: any) {
 
             let remote: { config: LocalConfig; revision: number | null; };
             try {
-                remote = await readRemoteConfig(settings.store.relayUrl, activeUserId, profileUserId, "mobile");
+                remote = await onUserRelay(profileUserId, relay => readRemoteConfig(relay, activeUserId, profileUserId, "mobile"));
                 remoteSourceRef.current = "mobile";
             } catch (err) {
                 const status = parseErrorStatusCode(err);
                 if (status !== 404) throw err;
-                remote = await readRemoteConfig(settings.store.relayUrl, activeUserId, profileUserId, "auto");
+                remote = await onUserRelay(profileUserId, relay => readRemoteConfig(relay, activeUserId, profileUserId, "auto"));
                 remoteSourceRef.current = "auto";
             }
             if (!editedSinceStart()) {
@@ -2668,13 +2796,13 @@ function ConfigPanel(props: any) {
                 ? remoteStateRef.current
                 : { userId: profileUserId, base: mergedConfig, config: mergedConfig, revision: null };
             // A merged result reaches the editor with the next refresh.
-            remoteStateRef.current = await pushRemoteConfigEdits(
-                settings.store.relayUrl,
+            remoteStateRef.current = await onUserRelay(profileUserId, relay => pushRemoteConfigEdits(
+                relay,
                 activeUserId,
                 mergedConfig,
                 known,
                 remoteSourceRef.current
-            );
+            ));
             if (!options?.quiet) setStatus(`Auto-saved ${profileUserId}'s config via relay`);
         }
         lastSavedSnapshotRef.current = JSON.stringify(appliedConfig);
@@ -3140,7 +3268,7 @@ function ConfigPanel(props: any) {
                                 return;
                             }
                             try {
-                                await requestRemoteAccess(settings.store.relayUrl, activeUserId, profileUserId);
+                                await onUserRelay(profileUserId, relay => requestRemoteAccess(relay, activeUserId, profileUserId));
                                 setStatus(`Requested config access from ${profileUserId}`);
                             } catch (err) {
                                 setStatus(formatConfigAccessError(err, profileUserId));
@@ -3652,7 +3780,7 @@ function ConfigPanel(props: any) {
                                             style={buttonStyle}
                                             onClick={async () => {
                                                 try {
-                                                    await approveAccessRequest(settings.store.relayUrl, activeUserId, requesterId);
+                                                    await answerAccessRequest(activeUserId, requesterId, approveAccessRequest);
                                                     await refresh();
                                                     setStatus(`Approved ${requesterId}`);
                                                 } catch (err) {
@@ -3666,7 +3794,7 @@ function ConfigPanel(props: any) {
                                             style={{ ...buttonStyle, background: "#da373c", borderColor: "#da373c" }}
                                             onClick={async () => {
                                                 try {
-                                                    await denyAccessRequest(settings.store.relayUrl, activeUserId, requesterId);
+                                                    await answerAccessRequest(activeUserId, requesterId, denyAccessRequest);
                                                     await refresh();
                                                     setStatus(`Denied ${requesterId}`);
                                                 } catch (err) {
@@ -3692,12 +3820,133 @@ function ConfigPanel(props: any) {
     );
 }
 
+// The relays in the plugin settings: this machine registers with all of them and profiles are
+// looked up on each. Edits go to the relayUrl setting, whose onChange moves the loopback.
+function RelayListSetting() {
+    const { relayUrl } = settings.use(["relayUrl"]);
+    const urls = relayUrls(relayUrl);
+    const [input, setInput] = React.useState("");
+    const [error, setError] = React.useState("");
+    const [notice, setNotice] = React.useState("");
+    const [statuses, setStatuses] = React.useState<Record<string, RelayStatus | undefined>>({});
+    const urlsKey = urls.join("\n");
+
+    React.useEffect(() => {
+        let cancelled = false;
+        for (const url of urlsKey.split("\n").filter(Boolean)) {
+            checkRelay(url).then(status => {
+                if (!cancelled) setStatuses(previous => ({ ...previous, [url]: status }));
+            });
+        }
+        return () => { cancelled = true; };
+    }, [urlsKey]);
+
+    const allow = async (url: string) => {
+        const result = await VencordNative.csp.requestAddOverride(url, ["connect-src"], "Key Intercept");
+        const { host } = new URL(url);
+        if (result === "ok" || result === "conflict") setNotice(`${host} is allowed. Fully restart Discord to connect to it.`);
+        else if (result === "unchecked") setNotice(`Not allowed: tick "I fully trust ${host}" in the dialog, then Allow.`);
+        else setNotice("");
+    };
+    const statusLabels: Record<RelayStatus, [string, string, string]> = {
+        ok: ["Up to date", "#23a55a", "Reachable and accepts this plugin's config"],
+        outdated: ["Outdated", "#f0b232", "Runs an older relay version: it can't take edits to configs from this plugin. Ask its owner to update it, or make another relay home."],
+        unreachable: ["Not reachable", "#f23f43", "No answer from the relay. If you just allowed it, fully restart Discord."],
+        blocked: ["Not allowed by Discord", "#f23f43", "Discord blocks connections to this host until Vencord allows it"]
+    };
+
+    const buttonStyle: React.CSSProperties = {
+        borderRadius: "4px",
+        border: "1px solid #5865f2",
+        background: "#5865f2",
+        color: "white",
+        padding: "4px 10px",
+        cursor: "pointer"
+    };
+    const removeStyle: React.CSSProperties = { ...buttonStyle, background: "#da373c", borderColor: "#da373c" };
+    const add = () => {
+        const result = addRelayUrl(relayUrl, input);
+        if ("error" in result) {
+            setError(result.error);
+            return;
+        }
+        settings.store.relayUrl = result.setting;
+        setInput("");
+        setError("");
+    };
+
+    return (
+        <div style={{ display: "flex", flexDirection: "column", gap: "8px", color: "var(--text-normal, #dbdee1)" }}>
+            <div style={{ fontWeight: 600 }}>Relays</div>
+            <div style={{ fontSize: "13px", color: "var(--text-muted, #b5bac1)" }}>
+                This machine registers with every relay and profiles are looked up on each. The home relay keeps
+                the phone's config. Discord asks to allow each new relay, then needs a restart before it can reach it.
+                A removed relay still lists you until it restarts.
+            </div>
+            {urls.length === 0 && <div>No relay set</div>}
+            {urls.map((url, index) => {
+                const status = statuses[url];
+                const [label, color, explanation] = status ? statusLabels[status] : ["Checking…", "#b5bac1", ""];
+                return (
+                    <div key={url} style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                        <span style={{ flex: "1 1 220px", overflowWrap: "anywhere" }}>{url}</span>
+                        {index === 0 && <span style={{ fontSize: "12px", fontWeight: 600 }}>Home</span>}
+                        <span style={{ fontSize: "12px", color }} title={explanation}>{label}</span>
+                        {status === "blocked" && (
+                            <button style={buttonStyle} onClick={() => { allow(url).catch(err => setNotice(String(err))); }}>
+                                Allow
+                            </button>
+                        )}
+                        {index > 0 && (
+                            <button style={buttonStyle} onClick={() => { settings.store.relayUrl = makeHomeRelayUrl(relayUrl, url); }}>
+                                Make home
+                            </button>
+                        )}
+                        <button
+                            style={{ ...removeStyle, opacity: urls.length > 1 ? 1 : 0.5, cursor: urls.length > 1 ? "pointer" : "not-allowed" }}
+                            disabled={urls.length <= 1}
+                            title={urls.length > 1 ? undefined : "Add another relay before removing this one"}
+                            onClick={() => { settings.store.relayUrl = removeRelayUrl(relayUrl, url); }}
+                        >
+                            Remove
+                        </button>
+                    </div>
+                );
+            })}
+            <div style={{ display: "flex", gap: "8px" }}>
+                <input
+                    style={{
+                        flex: 1,
+                        borderRadius: "4px",
+                        border: "1px solid #3f4147",
+                        background: "#1e1f22",
+                        color: "#f2f3f5",
+                        padding: "4px 8px"
+                    }}
+                    placeholder="https://relay.example.org"
+                    value={input}
+                    onChange={event => { setInput(event.currentTarget.value); setError(""); }}
+                    onKeyDown={event => { if (event.key === "Enter") add(); }}
+                />
+                <button style={buttonStyle} onClick={add}>Add</button>
+            </div>
+            {error && <div style={{ fontSize: "13px", color: "#f23f43" }}>{error}</div>}
+            {notice && <div style={{ fontSize: "13px" }}>{notice}</div>}
+        </div>
+    );
+}
+
 const settings = definePluginSettings({
     relayUrl: {
         type: OptionType.STRING,
-        description: "Public relay URL. Changing it moves this machine to that relay; Discord asks to allow it, then needs a restart.",
+        description: "Relay URLs, separated by commas; edited through the relay list.",
         default: DEFAULT_RELAY_URL,
+        hidden: true,
         onChange: scheduleApplyRelaySetting
+    },
+    relayList: {
+        type: OptionType.COMPONENT,
+        component: RelayListSetting
     },
     loopbackTransportMode: {
         type: OptionType.STRING,
@@ -3720,8 +3969,8 @@ const plugin = definePlugin({
             await configureLoopbackTransport();
             const userId = currentUser().id;
             if (activeLoopbackTransport === "in_app_mobile") {
-                await syncInAppLoopback(settings.store.relayUrl, userId).catch(() => {});
-                await uploadMobileSnapshot(settings.store.relayUrl, userId).catch(() => {});
+                await syncInAppLoopback(homeRelayUrl(), userId).catch(() => {});
+                await uploadMobileSnapshot(homeRelayUrl(), userId).catch(() => {});
             }
             await readLocalConfig();
             startDesktopConfigBackgroundSync();
