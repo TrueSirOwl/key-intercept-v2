@@ -588,6 +588,43 @@ function waitMs(ms: number) {
     return new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
+// The Discord account the PC's loopback belongs to. Its config only changes that account's
+// messages: other accounts logged in to this Discord (an account switch, an allowed editor)
+// send theirs unchanged.
+let loopbackOwnerId = "";
+
+async function readLoopbackOwner(): Promise<string> {
+    const response = await fetch(`${LOOPBACK}/owner`, { cache: "no-store" });
+    if (!response.ok) throw new Error(`Failed loading the loopback owner: ${response.status}`);
+    const { owner_discord_id } = await response.json() as { owner_discord_id: unknown };
+    return normalizeDiscordId(owner_discord_id);
+}
+
+function isLoopbackOwnerLoggedIn(): boolean {
+    if (activeLoopbackTransport !== "desktop_http") return true;
+    const userId = currentUser()?.id;
+    return Boolean(userId) && userId === loopbackOwnerId;
+}
+
+// On start and whenever Discord (re)connects, which includes switching accounts.
+async function loadForCurrentAccount() {
+    await configureLoopbackTransport();
+    const userId = currentUser().id;
+    if (activeLoopbackTransport === "in_app_mobile") {
+        await syncInAppLoopback(homeRelayUrl(), userId).catch(() => {});
+        await uploadMobileSnapshot(homeRelayUrl(), userId).catch(() => {});
+    } else {
+        loopbackOwnerId = await readLoopbackOwner();
+        if (!isLoopbackOwnerLoggedIn()) {
+            stopDesktopConfigBackgroundSync();
+            console.info(`${LOG_PREFIX} logged in as ${userId}, not the loopback owner: messages go out unchanged`);
+            return;
+        }
+    }
+    await readLocalConfig();
+    startDesktopConfigBackgroundSync();
+}
+
 function stopDesktopConfigBackgroundSync() {
     desktopConfigSyncGeneration += 1;
     if (stopDesktopConfigSync) {
@@ -4147,14 +4184,7 @@ const plugin = definePlugin({
     settings,
     async start() {
         try {
-            await configureLoopbackTransport();
-            const userId = currentUser().id;
-            if (activeLoopbackTransport === "in_app_mobile") {
-                await syncInAppLoopback(homeRelayUrl(), userId).catch(() => {});
-                await uploadMobileSnapshot(homeRelayUrl(), userId).catch(() => {});
-            }
-            await readLocalConfig();
-            startDesktopConfigBackgroundSync();
+            await loadForCurrentAccount();
         } catch (err) {
             console.error("key-intercept failed to load local config", err);
         }
@@ -4166,7 +4196,14 @@ const plugin = definePlugin({
         stopDesktopConfigBackgroundSync();
         clearTimeout(relaySettingTimer);
     },
+    flux: {
+        CONNECTION_OPEN() {
+            loadForCurrentAccount()
+                .catch(err => console.error(`${LOG_PREFIX} reloading the config for this account failed`, err));
+        }
+    },
     onBeforeMessageSend(channelId: string, msg: { content: string }) {
+        if (!isLoopbackOwnerLoggedIn()) return;
         if (safewordPausesMessage(msg.content)) return;
         const channel = ChannelStore?.getChannel?.(channelId);
         if (!channel || !interceptConfig?.config) return;
